@@ -16,8 +16,10 @@
 #include <memory>
 #include <utility>
 #include <atomic>
+#include <chrono>
 
 #include <openvpn/io/io.hpp>
+#include <openvpn/log/statssnapshot.hpp>
 
 // Set up export of our public interface unless
 // OPENVPN_CORE_API_VISIBILITY_HIDDEN is defined
@@ -143,6 +145,30 @@ class MySessionStats : public SessionStats
     count_t stat_count(const size_t index) const
     {
         return get_stat_fast(index);
+    }
+
+    // UH VPN: the values a caller on another thread gets for a session with DCO
+    // (SessionStatsSnapshot); read on the session thread only.
+    SessionStatsValues values() const
+    {
+        SessionStatsValues v;
+        for (size_t i = 0; i < N_STATS; ++i)
+            v.stats[i] = get_stat_fast(i);
+        for (size_t i = 0; i < Error::N_ERRORS; ++i)
+            v.errors[i] = errors[i];
+        v.last_packet_received = last_packet_received();
+        return v;
+    }
+
+    static count_t combined_value(const SessionStatsValues &v, const size_t index)
+    {
+        if (index < combined_n())
+        {
+            if (index < N_STATS)
+                return v.stats[index];
+            return v.errors[index - N_STATS];
+        }
+        return 0;
     }
 
     count_t error_count(const size_t index) const
@@ -545,6 +571,37 @@ class ClientState
         async_stop_local_.stop();
     }
 
+    // DCO counters: SessionStats::dco_update() reads them through the DCO transport, which the
+    // session thread closes on stop and replaces on every reconnect, without a lock, and the
+    // session thread writes all counters and the last-packet time without a lock. So for a
+    // session with DCO, a caller on another thread never reads the live values: it queues a
+    // refresh on the session thread and gets the snapshot that refresh publishes, or the last
+    // published one if it does not come within 250 ms (SessionStatsSnapshot; at most one
+    // refresh queued). The posted refresh holds the snapshot and the stats object, never this
+    // ClientState, so a late run (a caller-owned io_context restarted after the client was
+    // destroyed) touches nothing freed.
+    // Returns false for a session without DCO (every platform without DCO, wintun and tap on
+    // Windows): the caller reads the values directly, as before this change.
+    bool dco_values(SessionStatsValues &out)
+    {
+        MySessionStats::Ptr s(stats);
+        if (!s || !s->has_dco())
+            return false;
+        SessionStatsSnapshot::Ptr snap(dco_snapshot);
+        if (io_context_->get_executor().running_in_this_thread())
+        {
+            refresh_dco(snap, s, false);
+            out = snap->last();
+            return true;
+        }
+        openvpn_io::io_context &ioc = *io_context_;
+        out = snap->fetch([&ioc, &snap, &s]()
+                          { openvpn_io::post(ioc, [snap, s]()
+                                             { refresh_dco(snap, s, true); }); },
+                          std::chrono::milliseconds(250));
+        return true;
+    }
+
     // disconnect
     void on_disconnect()
     {
@@ -581,6 +638,21 @@ class ClientState
     bool io_context_owned = false;
 
     std::atomic<bool> foreign_thread_ready{false};
+    SessionStatsSnapshot::Ptr dco_snapshot = std::make_shared<SessionStatsSnapshot>();
+
+    // session thread
+    // ends_refresh: run as the refresh fetch() queued (not a read on the session thread)
+    static void refresh_dco(const SessionStatsSnapshot::Ptr &snap, const MySessionStats::Ptr &s, const bool ends_refresh)
+    {
+        try
+        {
+            s->dco_update();
+        }
+        catch (...)
+        {
+        }
+        snap->publish(s->values(), ends_refresh);
+    }
 };
 }; // namespace Private
 
@@ -1164,8 +1236,9 @@ OPENVPN_CLIENT_EXPORT long long OpenVPNClient::stats_value(int index) const
         MySessionStats *stats = state->stats.get();
         if (stats)
         {
-            if (index == SessionStats::BYTES_IN || index == SessionStats::BYTES_OUT)
-                stats->dco_update();
+            SessionStatsValues v;
+            if (state->dco_values(v))
+                return MySessionStats::combined_value(v, index);
             return stats->combined_value(index);
         }
     }
@@ -1180,10 +1253,11 @@ OPENVPN_CLIENT_EXPORT std::vector<long long> OpenVPNClient::stats_bundle() const
     if (state->is_foreign_thread_access())
     {
         MySessionStats *stats = state->stats.get();
-        if (stats)
-            stats->dco_update();
+        SessionStatsValues v;
+        const bool dco = stats && state->dco_values(v);
         for (size_t i = 0; i < n; ++i)
-            sv.push_back(stats ? stats->combined_value(i) : 0);
+            sv.push_back(dco ? MySessionStats::combined_value(v, i) : stats ? stats->combined_value(i)
+                                                                            : 0);
     }
     else
     {
@@ -1206,7 +1280,17 @@ OPENVPN_CLIENT_EXPORT InterfaceStats OpenVPNClient::tun_stats() const
         // data.  Vice versa for TUN_*_IN.
         if (stats)
         {
-            stats->dco_update();
+            SessionStatsValues v;
+            if (state->dco_values(v))
+            {
+                ret.bytesOut = v.stats[SessionStats::TUN_BYTES_IN];
+                ret.bytesIn = v.stats[SessionStats::TUN_BYTES_OUT];
+                ret.packetsOut = v.stats[SessionStats::TUN_PACKETS_IN];
+                ret.packetsIn = v.stats[SessionStats::TUN_PACKETS_OUT];
+                ret.errorsOut = v.errors[Error::TUN_READ_ERROR];
+                ret.errorsIn = v.errors[Error::TUN_WRITE_ERROR];
+                return ret;
+            }
             ret.bytesOut = stats->stat_count(SessionStats::TUN_BYTES_IN);
             ret.bytesIn = stats->stat_count(SessionStats::TUN_BYTES_OUT);
             ret.packetsOut = stats->stat_count(SessionStats::TUN_PACKETS_IN);
@@ -1236,15 +1320,16 @@ OPENVPN_CLIENT_EXPORT TransportStats OpenVPNClient::transport_stats() const
         MySessionStats *stats = state->stats.get();
         if (stats)
         {
-            stats->dco_update();
-            ret.bytesOut = stats->stat_count(SessionStats::BYTES_OUT);
-            ret.bytesIn = stats->stat_count(SessionStats::BYTES_IN);
-            ret.packetsOut = stats->stat_count(SessionStats::PACKETS_OUT);
-            ret.packetsIn = stats->stat_count(SessionStats::PACKETS_IN);
+            SessionStatsValues v;
+            const bool dco = state->dco_values(v);
+            ret.bytesOut = dco ? v.stats[SessionStats::BYTES_OUT] : stats->stat_count(SessionStats::BYTES_OUT);
+            ret.bytesIn = dco ? v.stats[SessionStats::BYTES_IN] : stats->stat_count(SessionStats::BYTES_IN);
+            ret.packetsOut = dco ? v.stats[SessionStats::PACKETS_OUT] : stats->stat_count(SessionStats::PACKETS_OUT);
+            ret.packetsIn = dco ? v.stats[SessionStats::PACKETS_IN] : stats->stat_count(SessionStats::PACKETS_IN);
 
             // calculate time since last packet received
             {
-                const Time &lpr = stats->last_packet_received();
+                const Time &lpr = dco ? v.last_packet_received : stats->last_packet_received();
                 if (lpr.defined())
                 {
                     const Time::Duration dur = Time::now() - lpr;

@@ -22,6 +22,8 @@
 #include <openvpn/error/error.hpp>
 #include <openvpn/time/time.hpp>
 
+#include <atomic>
+
 namespace openvpn {
 
 class SessionStats : public RC<thread_safe_refcount>
@@ -196,6 +198,14 @@ class SessionStats : public RC<thread_safe_refcount>
     void dco_configure(SessionStats::DCOTransportSource *source)
     {
         dco_.reset(source);
+        has_dco_.store(source != nullptr, std::memory_order_release);
+    }
+
+    // UH VPN: whether a DCO transport has been configured. Safe to call from any thread
+    // (dco_ itself is only for the session thread).
+    bool has_dco() const
+    {
+        return has_dco_.load(std::memory_order_acquire);
     }
 
     bool dco_update()
@@ -250,6 +260,7 @@ class SessionStats : public RC<thread_safe_refcount>
     bool verbose_;
     Time last_packet_received_;
     DCOTransportSource::Ptr dco_;
+    std::atomic<bool> has_dco_{false};
     volatile count_t stats_[N_STATS];
     std::array<std::weak_ptr<inc_callback_t>, N_STATS> inc_callbacks_;
 };
