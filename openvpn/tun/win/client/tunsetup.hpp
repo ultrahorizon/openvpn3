@@ -308,6 +308,25 @@ class Setup : public SetupBase
 #endif
     }
 
+    // UH VPN: the block-ipv6 routes, each a required route (RequiredRoutes: present with any
+    // metric, so a stock client's identical route counts). Static for unit checks.
+    static void add_block_ipv6_routes(ActionList &create, ActionList &destroy, IpCfg::RequiredRoutes *required)
+    {
+        for (const auto &n : IpCfg::block_ipv6_nets)
+        {
+#ifndef OPENVPN_USE_NETSH
+            IpCfg::RouteState::Ptr state(new IpCfg::RouteState());
+            RCPtr<IpCfg::ActionBlockIpv6Route> add(new IpCfg::ActionBlockIpv6Route(n.net, n.prefix_len, true, state));
+            if (required)
+                required->add(add->row(), std::string(n.net) + '/' + std::to_string(n.prefix_len) + " if=" + std::to_string(IpCfg::BLOCK_IPV6_IFINDEX) + " (block-ipv6)", state);
+            create.add(Action::Ptr(add));
+#else
+            create.add(IpCfg::block_ipv6_route(n, true));
+#endif
+            destroy.add(IpCfg::block_ipv6_route(n, false));
+        }
+    }
+
     static void add_bypass_route(const Util::BestGateway &gw,
                                  const std::string &route,
                                  bool ipv6,
@@ -593,20 +612,7 @@ class Setup : public SetupBase
         // Should we block IPv6?
         if (pull.block_ipv6)
         {
-            static const struct
-            {
-                const char *net;
-                unsigned int prefix_len;
-            } block_ipv6_net[] = {
-                {"2000::", 4},
-                {"3000::", 4},
-                {"fc00::", 7},
-            };
-            for (size_t i = 0; i < array_size(block_ipv6_net); ++i)
-            {
-                create.add(IpCfg::route(block_ipv6_net[i].net, block_ipv6_net[i].prefix_len, 1, "interface=1", "", -1, true));
-                destroy.add(IpCfg::route(block_ipv6_net[i].net, block_ipv6_net[i].prefix_len, 1, "interface=1", "", -1, false));
-            }
+            add_block_ipv6_routes(create, destroy, required_.get());
         }
 
         // Set IPv6 Interface
