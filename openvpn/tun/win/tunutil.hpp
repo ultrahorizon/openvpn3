@@ -58,6 +58,7 @@
 #include <openvpn/addr/ipv6.hpp>
 #include <openvpn/tun/builder/capture.hpp>
 #include <openvpn/win/reg.hpp>
+#include <openvpn/tun/win/ipcfg.hpp>
 #include <openvpn/win/scoped_handle.hpp>
 #include <openvpn/win/unicode.hpp>
 #include <openvpn/win/cmd.hpp>
@@ -1239,9 +1240,58 @@ class ActionDeleteAllRoutesOnInterface : public Action
         return "ActionDeleteAllRoutesOnInterface iface_index=" + std::to_string(iface_index);
     }
 
+    // UH VPN: a route the reset leaves because Windows itself assigns it to every interface:
+    // 224.0.0.0/4, 255.255.255.255/32, ff00::/8 and IPv6 link-local (fe80::/64 and longer), but
+    // only when it is not a static route (MIB_IPPROTO_NETMGMT, what CreateIpForwardEntry2,
+    // netsh and route.exe make). A static route in these ranges was added by a program, for
+    // example a session of ours that never reached its teardown, and is removed like any other.
+    static bool windows_assigned(const MIB_IPFORWARD_ROW2 &row)
+    {
+        if (row.Protocol == static_cast<NL_ROUTE_PROTOCOL>(MIB_IPPROTO_NETMGMT))
+            return false;
+        const unsigned int pl = row.DestinationPrefix.PrefixLength;
+        if (row.DestinationPrefix.Prefix.si_family == AF_INET)
+        {
+            const std::string net = IPv4::Addr::from_uint32(ntohl(row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr)).to_string();
+            return (net == "224.0.0.0" && pl == 4) || (net == "255.255.255.255" && pl == 32);
+        }
+        if (row.DestinationPrefix.Prefix.si_family == AF_INET6)
+        {
+            const IPv6::Addr net = IPv6::Addr::from_byte_string(row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte);
+            const IPv6::Addr ll_net = IPv6::Addr::from_string("fe80::");
+            const IPv6::Addr ll_mask = IPv6::Addr::netmask_from_prefix_len(64);
+            return (net.to_string() == "ff00::" && pl == 8) || ((net & ll_mask) == ll_net && pl >= 64);
+        }
+        return false;
+    }
+
   private:
     static void remove_all_ipv4_routes_on_iface(DWORD index, ActionList &actions)
     {
+#ifndef OPENVPN_USE_NETSH
+        unique_ptr_del<const MIB_IPFORWARD_TABLE2> rt2(windows_routing_table2(AF_INET),
+                                                       [](const MIB_IPFORWARD_TABLE2 *p)
+                                                       { FreeMibTable((PVOID)p); });
+        if (rt2)
+        {
+            for (size_t i = 0; i < rt2->NumEntries; ++i)
+            {
+                const MIB_IPFORWARD_ROW2 *row = &rt2->Table[i];
+                if (row->InterfaceIndex != index || row->DestinationPrefix.Prefix.si_family != AF_INET)
+                    continue;
+                const IPv4::Addr net = IPv4::Addr::from_uint32(ntohl(row->DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr));
+                const std::string net_str = net.to_string();
+                const unsigned int pl = row->DestinationPrefix.PrefixLength;
+
+                // don't remove multicast route or other Windows-assigned routes
+                // (UH VPN: only those Windows assigned; see windows_assigned)
+                if (windows_assigned(*row))
+                    continue;
+
+                actions.add(new IpCfg::ActionDeleteRouteRow(*row, net_str + '/' + openvpn::to_string(pl)));
+            }
+        }
+#else
         std::unique_ptr<const MIB_IPFORWARDTABLE> rt(windows_routing_table());
         if (rt)
         {
@@ -1265,6 +1315,7 @@ class ActionDeleteAllRoutesOnInterface : public Action
                 }
             }
         }
+#endif
     }
 
     static void remove_all_ipv6_routes_on_iface(DWORD index, ActionList &actions)
@@ -1274,8 +1325,6 @@ class ActionDeleteAllRoutesOnInterface : public Action
                                                        { FreeMibTable((PVOID)p); });
         if (rt2)
         {
-            const IPv6::Addr ll_net = IPv6::Addr::from_string("fe80::");
-            const IPv6::Addr ll_mask = IPv6::Addr::netmask_from_prefix_len(64);
             for (size_t i = 0; i < rt2->NumEntries; ++i)
             {
                 const MIB_IPFORWARD_ROW2 *row = &rt2->Table[i];
@@ -1288,11 +1337,14 @@ class ActionDeleteAllRoutesOnInterface : public Action
                         const std::string net_str = net.to_string();
 
                         // don't remove multicast route or other Windows-assigned routes
-                        if (net_str == "ff00::" && pl == 8)
+                        // (UH VPN: only those Windows assigned; see windows_assigned)
+                        if (windows_assigned(*row))
                             continue;
-                        if ((net & ll_mask) == ll_net && pl >= 64)
-                            continue;
+#ifndef OPENVPN_USE_NETSH
+                        actions.add(new IpCfg::ActionDeleteRouteRow(*row, net_str + '/' + openvpn::to_string(pl)));
+#else
                         actions.add(new WinCmd("netsh interface ipv6 delete route " + net_str + '/' + openvpn::to_string(pl) + ' ' + openvpn::to_string(index) + " store=active"));
+#endif
                     }
                 }
             }
