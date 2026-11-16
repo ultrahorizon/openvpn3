@@ -33,6 +33,8 @@
 #include <netioapi.h>
 #include <objbase.h> // IIDFromString
 
+#include <atomic>
+#include <functional>
 #include <string>
 #include <sstream>
 #include <vector>
@@ -72,7 +74,8 @@ struct RouteState : public RC<thread_unsafe_refcount>
     static constexpr DWORD NOT_RUN = 0xFFFFFFFF;
 
     DWORD add_result = NOT_RUN;
-    bool created = false;
+    // atomic: the block-ipv6 guard's callback thread sets it when it puts our row back
+    std::atomic<bool> created{false};
     // The row exactly as our add submitted it (interface LUID, metric, protocol): an owned
     // delete removes only a row that still matches it. Never read back after the add, which
     // could already see another program's replacement.
@@ -314,27 +317,55 @@ struct BlockIpv6Net
 };
 inline constexpr BlockIpv6Net block_ipv6_nets[] = {{"2000::", 4}, {"3000::", 4}, {"fc00::", 7}};
 
+// The route row of one of our block-ipv6 routes.
+inline MIB_IPFORWARD_ROW2 block_ipv6_row(const std::string &net, const unsigned int prefix_len)
+{
+    MIB_IPFORWARD_ROW2 row;
+    InitializeIpForwardEntry(&row);
+    row.InterfaceIndex = BLOCK_IPV6_IFINDEX;
+    row.DestinationPrefix.Prefix = detail::sockaddr_inet(IP::Addr::from_string(net));
+    row.DestinationPrefix.PrefixLength = static_cast<UINT8>(prefix_len);
+    row.NextHop = detail::unspecified(AF_INET6);
+    row.Metric = BLOCK_IPV6_METRIC;
+    row.Protocol = static_cast<NL_ROUTE_PROTOCOL>(MIB_IPPROTO_NETMGMT);
+    return row;
+}
+
+// Whether a route row (as a change notification gives it) is one of the block-ipv6 routes:
+// one of the three prefixes, on the loopback interface, on-link. Any metric.
+inline const BlockIpv6Net *block_ipv6_net_of(const MIB_IPFORWARD_ROW2 &row)
+{
+    if (row.InterfaceIndex != BLOCK_IPV6_IFINDEX || row.DestinationPrefix.Prefix.si_family != AF_INET6)
+        return nullptr;
+    static const IN6_ADDR any = {};
+    if (::memcmp(&row.NextHop.Ipv6.sin6_addr, &any, sizeof(any)) != 0)
+        return nullptr;
+    for (const auto &n : block_ipv6_nets)
+    {
+        const MIB_IPFORWARD_ROW2 ours = block_ipv6_row(n.net, n.prefix_len);
+        if (row.DestinationPrefix.PrefixLength == ours.DestinationPrefix.PrefixLength
+            && ::memcmp(&row.DestinationPrefix.Prefix.Ipv6.sin6_addr, &ours.DestinationPrefix.Prefix.Ipv6.sin6_addr, sizeof(IN6_ADDR)) == 0)
+            return &n;
+    }
+    return nullptr;
+}
+
 class ActionBlockIpv6Route : public Action
 {
   public:
     // UH VPN: state, when given, receives the add's result (see RequiredRoutes)
     ActionBlockIpv6Route(const std::string &net, const unsigned int prefix_len, const bool add,
                          RouteState::Ptr state = RouteState::Ptr(), const RouteApi &api = system_route_api())
-        : add_(add), state_(std::move(state)), api_(api)
+        : row_(block_ipv6_row(net, prefix_len)), add_(add), state_(std::move(state)), api_(api)
     {
-        InitializeIpForwardEntry(&row_);
-        row_.InterfaceIndex = BLOCK_IPV6_IFINDEX;
-        row_.DestinationPrefix.Prefix = detail::sockaddr_inet(IP::Addr::from_string(net));
-        row_.DestinationPrefix.PrefixLength = static_cast<UINT8>(prefix_len);
-        row_.NextHop = detail::unspecified(AF_INET6);
-        row_.Metric = BLOCK_IPV6_METRIC;
-        row_.Protocol = static_cast<NL_ROUTE_PROTOCOL>(MIB_IPPROTO_NETMGMT);
         desc_ = "block-ipv6 route " + net + '/' + std::to_string(prefix_len) + " if="
                 + std::to_string(BLOCK_IPV6_IFINDEX) + " metric=" + std::to_string(BLOCK_IPV6_METRIC);
     }
 
     // add: log it, and say so if the route was there already (not ours: left to its owner).
-    // delete: silent if absent; removes it only if it carries our metric.
+    // delete: with a state (the setup's own rollback and teardown), only a row this session
+    // created (its add, or the guard putting it back); silent if absent; removes it only if it
+    // carries our metric. Without a state (crash cleanup) by the metric alone.
     void execute(std::ostream &os) override
     {
         if (add_)
@@ -344,12 +375,18 @@ class ActionBlockIpv6Route : public Action
             if (state_)
             {
                 state_->add_result = err;
-                state_->created = err == NO_ERROR;
+                if (err == NO_ERROR) // never cleared here: the guard may have put our row back first
+                    state_->created = true;
             }
             if (err == ERROR_OBJECT_ALREADY_EXISTS)
                 os << "IPHelper: block-ipv6 route exists already (another client's), left to it\n";
             else
                 detail::result(os, err);
+            return;
+        }
+        if (state_ && !state_->created)
+        {
+            os << "IPHelper: " << desc_ << ": not added by this session, left alone\n";
             return;
         }
         MIB_IPFORWARD_ROW2 cur = row_;
@@ -733,9 +770,17 @@ class RequiredRoutes : public RC<thread_unsafe_refcount>
         entries_.push_back({row, desc, std::move(state)});
     }
 
+    // UH VPN: a condition the session needs besides its rows (the block-ipv6 guard's
+    // subscription): problem() says why it does not hold, or returns "" when it does. Checked
+    // with the rows, and a failed one fails setup the same way.
+    void add_check(const std::string &desc, std::function<std::string()> problem)
+    {
+        checks_.push_back({desc, std::move(problem)});
+    }
+
     bool empty() const
     {
-        return entries_.empty();
+        return entries_.empty() && checks_.empty();
     }
 
     std::size_t size() const
@@ -772,6 +817,14 @@ class RequiredRoutes : public RC<thread_unsafe_refcount>
             missing += (missing.empty() ? ": " : ", ") + e.desc + " (add: " + result_text(first) + ")";
         }
         os << "required routes: " << present << " of " << entries_.size() << " present\n";
+        for (const auto &c : checks_)
+        {
+            const std::string p = c.problem();
+            if (p.empty())
+                continue;
+            os << "required " << c.desc << ": " << p << "\n";
+            missing += (missing.empty() ? ": " : ", ") + c.desc + " (" + p + ")";
+        }
         return missing.empty() ? std::string() : REQUIRED_ROUTES_MISSING + missing;
     }
 
@@ -800,7 +853,14 @@ class RequiredRoutes : public RC<thread_unsafe_refcount>
         return "error " + std::to_string(err);
     }
 
+    struct Check
+    {
+        std::string desc;
+        std::function<std::string()> problem;
+    };
+
     std::vector<Entry> entries_;
+    std::vector<Check> checks_;
 };
 
 // ---- factories used by TunWin::Setup: one call per former netsh command line

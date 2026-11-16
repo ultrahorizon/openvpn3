@@ -47,6 +47,11 @@
 
 #include <versionhelpers.h>
 
+#include <chrono>
+#include <deque>
+#include <iterator>
+#include <mutex>
+
 // use IP Helper on Windows by default
 #ifdef OPENVPN_USE_NETSH
 #define TUNWINDOWS Util::TunNETSH
@@ -55,6 +60,188 @@
 #endif
 
 namespace openvpn::TunWin {
+
+#ifndef OPENVPN_USE_NETSH
+/**
+ * @brief Puts our block-ipv6 routes back when someone else removes them
+ *
+ * Stock openvpn3 clients add the same block-ipv6 routes (prefix, interface and next hop) and
+ * delete them when they disconnect, and a delete does not look at the metric. While a session
+ * of ours has block-ipv6 in force, this watches IPv6 route changes (NotifyRouteChange2) and,
+ * when one of the three block-ipv6 routes is deleted, adds ours again. Our own teardown stops
+ * the guard before it removes the routes. At most max_readds re-adds per window: a client that
+ * keeps deleting them gets the last word (and a log line) instead of a loop.
+ */
+class BlockIpv6Guard : public RC<thread_safe_refcount>
+{
+  public:
+    using Ptr = RCPtr<BlockIpv6Guard>;
+    static constexpr std::size_t max_readds = 10;
+    static constexpr std::chrono::seconds window{60};
+    static constexpr DWORD NOT_STARTED = 0xFFFFFFFF;
+
+    // UH VPN: the two notification calls, as one value so that unit checks can give fakes
+    struct Api
+    {
+        DWORD(WINAPI *notify)(ADDRESS_FAMILY, PIPFORWARD_CHANGE_CALLBACK, PVOID, BOOLEAN, HANDLE *);
+        DWORD(WINAPI *cancel)(HANDLE);
+    };
+
+    static const Api &system_api()
+    {
+        static const Api api{&::NotifyRouteChange2, &::CancelMibChangeNotify2};
+        return api;
+    }
+
+    explicit BlockIpv6Guard(const Api &api = system_api(), const IpCfg::RouteApi &routes = IpCfg::system_route_api())
+        : api_(api), routes_(routes)
+    {
+    }
+
+    // UH VPN: the ownership state shared by block route n's add and its delete. A row the guard
+    // puts back is this session's, so the teardown removes it; set before start().
+    void own(const IpCfg::BlockIpv6Net &n, IpCfg::RouteState::Ptr state)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        owned_[&n - IpCfg::block_ipv6_nets] = std::move(state);
+    }
+
+    void start(std::ostream &os)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (handle_)
+            return;
+        logwrap_ = Log::Context::Wrapper();
+        active_ = true;
+        const DWORD err = api_.notify(AF_INET6, &BlockIpv6Guard::on_change, this, FALSE, &handle_);
+        start_error_ = err;
+        if (err != NO_ERROR)
+        {
+            handle_ = nullptr;
+            active_ = false;
+            os << "block-ipv6 guard: NotifyRouteChange2 error " << err << ", routes not watched\n";
+            return;
+        }
+        os << "block-ipv6 guard: watching the block-ipv6 routes\n";
+    }
+
+    // Must not be called from the notification callback (CancelMibChangeNotify2 waits for it).
+    void stop(std::ostream &os)
+    {
+        HANDLE h = nullptr;
+        std::size_t readded = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            active_ = false;
+            h = handle_;
+            handle_ = nullptr;
+            readded = readded_total_;
+        }
+        if (h)
+        {
+            api_.cancel(h);
+            os << "block-ipv6 guard: stopped (" << readded << " route(s) put back)\n";
+        }
+    }
+
+    // Why the guard is not watching, or "" while it is: the end of setup requires it
+    // (RequiredRoutes::add_check), since the block rows can be taken away at any time after.
+    std::string problem()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (handle_ && active_)
+            return std::string();
+        if (start_error_ == NOT_STARTED)
+            return "not started";
+        if (start_error_ != NO_ERROR)
+            return "NotifyRouteChange2 error " + std::to_string(start_error_);
+        return "no longer watching";
+    }
+
+    ~BlockIpv6Guard()
+    {
+        std::ostringstream os;
+        stop(os);
+    }
+
+  private:
+    static VOID WINAPI on_change(PVOID ctx, PMIB_IPFORWARD_ROW2 row, MIB_NOTIFICATION_TYPE type)
+    {
+        if (type == MibDeleteInstance && row)
+            static_cast<BlockIpv6Guard *>(ctx)->deleted(*row);
+    }
+
+    void deleted(const MIB_IPFORWARD_ROW2 &row)
+    {
+        const IpCfg::BlockIpv6Net *n = IpCfg::block_ipv6_net_of(row);
+        if (!n)
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_)
+            return;
+        Log::Context logctx(logwrap_);
+        const auto now = std::chrono::steady_clock::now();
+        while (!readds_.empty() && now - readds_.front() > window)
+            readds_.pop_front();
+        if (readds_.size() >= max_readds)
+        {
+            active_ = false;
+            OPENVPN_LOG("block-ipv6 guard: routes removed " << max_readds << " times within " << window.count()
+                                                            << " s by another program; no longer putting them back");
+            return;
+        }
+        readds_.push_back(now);
+        MIB_IPFORWARD_ROW2 ours = IpCfg::block_ipv6_row(n->net, n->prefix_len);
+        const DWORD err = routes_.create(&ours);
+        if (err == NO_ERROR)
+        {
+            ++readded_total_;
+            if (const auto &state = owned_[n - IpCfg::block_ipv6_nets])
+                state->created = true;
+        }
+        OPENVPN_LOG("block-ipv6 guard: route " << n->net << '/' << n->prefix_len << " was removed by another program; "
+                                               << (err == NO_ERROR || err == ERROR_OBJECT_ALREADY_EXISTS ? "put back" : "could not put it back, error " + std::to_string(err)));
+    }
+
+    const Api &api_;
+    const IpCfg::RouteApi &routes_;
+    std::mutex mutex_;
+    HANDLE handle_ = nullptr;
+    bool active_ = false;
+    DWORD start_error_ = NOT_STARTED;
+    std::deque<std::chrono::steady_clock::time_point> readds_;
+    std::size_t readded_total_ = 0;
+    IpCfg::RouteState::Ptr owned_[std::size(IpCfg::block_ipv6_nets)];
+    Log::Context::Wrapper logwrap_;
+};
+
+class ActionBlockIpv6Guard : public Action
+{
+  public:
+    ActionBlockIpv6Guard(BlockIpv6Guard::Ptr guard, const bool start)
+        : guard_(std::move(guard)), start_(start)
+    {
+    }
+
+    void execute(std::ostream &os) override
+    {
+        if (start_)
+            guard_->start(os);
+        else
+            guard_->stop(os);
+    }
+
+    std::string to_string() const override
+    {
+        return start_ ? "block-ipv6 guard start" : "block-ipv6 guard stop";
+    }
+
+  private:
+    BlockIpv6Guard::Ptr guard_;
+    const bool start_;
+};
+#endif
+
 class Setup : public SetupBase
 {
   public:
@@ -310,20 +497,40 @@ class Setup : public SetupBase
 
     // UH VPN: the block-ipv6 routes, each a required route (RequiredRoutes: present with any
     // metric, so a stock client's identical route counts). Static for unit checks.
-    static void add_block_ipv6_routes(ActionList &create, ActionList &destroy, IpCfg::RequiredRoutes *required)
+    static void add_block_ipv6_routes(ActionList &create, ActionList &destroy, IpCfg::RequiredRoutes *required,
+                                      const IpCfg::RouteApi &api = IpCfg::system_route_api(),
+                                      const BlockIpv6Guard::Api &guard_api = BlockIpv6Guard::system_api())
     {
+#ifndef OPENVPN_USE_NETSH
+        // The guard starts before the routes are added, so that a route another client deletes
+        // at any time after our add is put back (RequiredRoutes then reads all three back at the
+        // end of setup), and stops first in teardown, so that it never fights our own deletes.
+        // It is required too: a guard that could not subscribe fails setup like a missing row
+        // (rows another client supplies now would go when it disconnects, with nobody to put
+        // them back).
+        BlockIpv6Guard::Ptr guard(new BlockIpv6Guard(guard_api, api));
+        create.add(new ActionBlockIpv6Guard(guard, true));
+        destroy.add(new ActionBlockIpv6Guard(guard, false));
+        if (required)
+            required->add_check("block-ipv6 guard", [guard]()
+                                { return guard->problem(); });
+#endif
         for (const auto &n : IpCfg::block_ipv6_nets)
         {
 #ifndef OPENVPN_USE_NETSH
+            // One state for the add, the guard and the delete: the rollback and the teardown
+            // remove only rows this session created, never a row another client had there.
             IpCfg::RouteState::Ptr state(new IpCfg::RouteState());
-            RCPtr<IpCfg::ActionBlockIpv6Route> add(new IpCfg::ActionBlockIpv6Route(n.net, n.prefix_len, true, state));
+            guard->own(n, state);
+            RCPtr<IpCfg::ActionBlockIpv6Route> add(new IpCfg::ActionBlockIpv6Route(n.net, n.prefix_len, true, state, api));
             if (required)
                 required->add(add->row(), std::string(n.net) + '/' + std::to_string(n.prefix_len) + " if=" + std::to_string(IpCfg::BLOCK_IPV6_IFINDEX) + " (block-ipv6)", state);
             create.add(Action::Ptr(add));
+            destroy.add(new IpCfg::ActionBlockIpv6Route(n.net, n.prefix_len, false, state, api));
 #else
             create.add(IpCfg::block_ipv6_route(n, true));
-#endif
             destroy.add(IpCfg::block_ipv6_route(n, false));
+#endif
         }
     }
 
