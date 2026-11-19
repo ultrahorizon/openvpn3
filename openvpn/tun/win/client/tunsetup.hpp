@@ -242,6 +242,255 @@ class ActionBlockIpv6Guard : public Action
 };
 #endif
 
+/**
+ * @brief UH VPN: a file listing the routes a session adds on a physical interface
+ *
+ * The bypass route to the server and pushed net_gateway (exclude) routes go on the physical
+ * interface, where nothing marks them as a VPN's: a session that never reaches its teardown
+ * (crash, killed process) leaves them, and crash cleanup of the VPN adapter cannot find them.
+ * When the client names a file (ClientAPI::Config::windowsRouteRecordFile), the session keeps
+ * in it what it is adding and what it added there, so that the application can remove exactly
+ * those after a crash, and nothing else:
+ *   - before anything is changed, each route is written as pending: about to be added, not
+ *     known to be ours. Crash cleanup never deletes a pending route (a crash right after our
+ *     add leaves that one route, rather than risk another program's).
+ *   - right after each add, the file is rewritten: a route whose add created it (its
+ *     RouteState says created) is confirmed (a "route" line); one whose add failed, for
+ *     example because another program had put the same route in first, is dropped.
+ *   - at teardown the file is deleted, or, if a route this session made could not be removed
+ *     (still created), rewritten with only those, confirmed, for the application's crash
+ *     cleanup to settle.
+ * A route that exists already before setup is another program's and is not written as
+ * pending (logged); one whose lookup fails otherwise is not written either: the add's own
+ * result decides whether it is confirmed.
+ *
+ * Format (UTF-8 text, written to a temporary file and moved over the old one):
+ *   uhvpn-route-record 2
+ *   boot <seconds since 1970 at which this boot started, from GetTickCount64>
+ *   pid <process id>
+ *   pending <network>/<prefix length> <interface LUID> <next hop, or - for on-link> <metric> <protocol>
+ *   route <network>/<prefix length> <interface LUID> <next hop, or - for on-link> <metric> <protocol>
+ *
+ * The protocol is 3 (MIB_IPPROTO_NETMGMT), as IpCfg::ActionRoute creates the row: the
+ * application removes a confirmed route only if the row still has its interface, next hop,
+ * metric and protocol. A confirmed line carries the values the add submitted.
+ */
+class RouteRecord : public RC<thread_unsafe_refcount>
+{
+  public:
+    using Ptr = RCPtr<RouteRecord>;
+
+    explicit RouteRecord(std::string path, const IpCfg::RouteApi &api = IpCfg::system_route_api())
+        : path_(std::move(path)), api_(api)
+    {
+    }
+
+    // metric: as the route is added (IpCfg::ActionRoute gives -1 as 256). owner: the
+    // RouteState its add and owned delete share.
+    void add(const std::string &dest, const unsigned int prefix_len, const DWORD if_index, const std::string &nexthop, const int metric,
+             IpCfg::RouteState::Ptr owner)
+    {
+        entries_.push_back({dest, prefix_len, if_index, nexthop, metric >= 0 ? static_cast<ULONG>(metric) : 256u, std::move(owner)});
+    }
+
+    bool empty() const
+    {
+        return entries_.empty();
+    }
+
+    // Before anything is changed: every route not yet there, as pending.
+    void write(std::ostream &os)
+    {
+        std::size_t n = 0;
+        for (auto &e : entries_)
+        {
+            const IP::Addr net = IP::Addr::from_string(e.dest).network_addr(e.prefix_len);
+            const std::string desc = net.to_string() + '/' + std::to_string(e.prefix_len) + " if=" + std::to_string(e.if_index);
+            NET_LUID luid{};
+            const DWORD lerr = api_.luid(e.if_index, &luid);
+            if (lerr != NO_ERROR)
+            {
+                os << "route record: no LUID for interface " << e.if_index << " (error " << lerr << "), " << desc << " not written as pending\n";
+                continue;
+            }
+            MIB_IPFORWARD_ROW2 row;
+            ::InitializeIpForwardEntry(&row);
+            row.InterfaceLuid = luid;
+            row.InterfaceIndex = 0;
+            row.DestinationPrefix.Prefix = IpCfg::detail::sockaddr_inet(net);
+            row.DestinationPrefix.PrefixLength = static_cast<UINT8>(e.prefix_len);
+            row.NextHop = e.nexthop.empty() ? IpCfg::detail::unspecified(row.DestinationPrefix.Prefix.si_family)
+                                            : IpCfg::detail::sockaddr_inet(IP::Addr::from_string(e.nexthop));
+            const DWORD found = api_.get(&row);
+            if (found == NO_ERROR)
+            {
+                os << "route record: " << desc << " exists already (another program's), not written as pending\n";
+                continue;
+            }
+            if (found != ERROR_NOT_FOUND && found != ERROR_FILE_NOT_FOUND)
+            {
+                os << "route record: " << desc << " cannot be looked up (error " << found << "), not written as pending\n";
+                continue;
+            }
+            e.luid = luid;
+            e.pending = true;
+            ++n;
+        }
+        const DWORD err = write_file(render(false));
+        if (err == NO_ERROR)
+            os << "route record: " << n << " route(s) on the physical interface pending, recorded for crash cleanup once added\n";
+        else
+            os << "route record: cannot write " << path_ << ", error " << err << "\n";
+    }
+
+    // Right after a route's add: routes this session created confirmed, failed adds dropped.
+    void confirm(std::ostream &os) const
+    {
+        const DWORD err = write_file(render(false));
+        if (err != NO_ERROR)
+            os << "route record: cannot rewrite " << path_ << ", error " << err << "\n";
+    }
+
+    // At teardown: deleted, or, if a route this session made could not be removed, rewritten
+    // with only those routes.
+    void remove(std::ostream &os) const
+    {
+        std::size_t left = 0;
+        for (const auto &e : entries_)
+            if (e.owner && e.owner->created)
+                ++left;
+        if (left)
+        {
+            const DWORD err = write_file(render(true));
+            if (err == NO_ERROR)
+                os << "route record: " << left << " route(s) of this session could not be removed: kept recorded for crash cleanup\n";
+            else
+                os << "route record: cannot rewrite " << path_ << ", error " << err << "\n";
+            return;
+        }
+        const std::wstring w = wstring::from_utf8(path_);
+        if (::DeleteFileW(w.c_str()))
+            os << "route record: removed\n";
+        else if (::GetLastError() != ERROR_FILE_NOT_FOUND)
+            os << "route record: cannot delete " << path_ << ", error " << ::GetLastError() << "\n";
+    }
+
+  private:
+    struct Entry
+    {
+        std::string dest;
+        unsigned int prefix_len;
+        DWORD if_index;
+        std::string nexthop;
+        ULONG metric;
+        IpCfg::RouteState::Ptr owner;
+        NET_LUID luid{};      // set by write
+        bool pending = false; // written as pending by write
+    };
+
+    // confirmed: created by this session (the row its add submitted); pending: written as
+    // pending and not yet added (teardown: none)
+    std::string render(const bool teardown) const
+    {
+        std::ostringstream text;
+        text << "uhvpn-route-record 2\n";
+        text << "boot " << (static_cast<long long>(::time(nullptr)) - static_cast<long long>(::GetTickCount64() / 1000)) << "\n";
+        text << "pid " << ::GetCurrentProcessId() << "\n";
+        for (const auto &e : entries_)
+        {
+            if (e.owner && e.owner->created)
+            {
+                const MIB_IPFORWARD_ROW2 &r = e.owner->row;
+                text << "route " << line(e, r.InterfaceLuid.Value, r.Metric, static_cast<unsigned int>(r.Protocol));
+            }
+            else if (!teardown && e.pending && e.owner && e.owner->add_result == IpCfg::RouteState::NOT_RUN)
+                text << "pending " << line(e, e.luid.Value, e.metric, static_cast<unsigned int>(MIB_IPPROTO_NETMGMT));
+        }
+        return text.str();
+    }
+
+    static std::string line(const Entry &e, const ULONG64 luid, const ULONG metric, const unsigned int protocol)
+    {
+        const IP::Addr net = IP::Addr::from_string(e.dest).network_addr(e.prefix_len);
+        std::ostringstream text;
+        text << net.to_string() << '/' << e.prefix_len << ' ' << luid << ' '
+             << (e.nexthop.empty() ? std::string("-") : IP::Addr::from_string(e.nexthop).to_string()) << ' '
+             << metric << ' ' << protocol << "\n";
+        return text.str();
+    }
+
+    DWORD write_file(const std::string &data) const
+    {
+        const std::wstring final_path = wstring::from_utf8(path_);
+        const std::wstring tmp = final_path + L".tmp";
+        HANDLE h = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return ::GetLastError();
+        DWORD written = 0;
+        const BOOL ok = ::WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr)
+                        && written == data.size() && ::FlushFileBuffers(h);
+        const DWORD err = ok ? NO_ERROR : ::GetLastError();
+        ::CloseHandle(h);
+        if (!ok)
+        {
+            ::DeleteFileW(tmp.c_str());
+            return err ? err : ERROR_WRITE_FAULT;
+        }
+        if (!::MoveFileExW(tmp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            const DWORD e = ::GetLastError();
+            ::DeleteFileW(tmp.c_str());
+            return e;
+        }
+        return NO_ERROR;
+    }
+
+    const std::string path_;
+    const IpCfg::RouteApi &api_;
+    std::vector<Entry> entries_;
+};
+
+class ActionRouteRecord : public Action
+{
+  public:
+    enum Step
+    {
+        WRITE,   // setup, before anything is changed
+        CONFIRM, // setup, right after a route's add
+        REMOVE,  // teardown, after everything else is undone
+    };
+
+    ActionRouteRecord(RouteRecord::Ptr record, const Step step)
+        : record_(std::move(record)), step_(step)
+    {
+    }
+
+    void execute(std::ostream &os) override
+    {
+        switch (step_)
+        {
+        case WRITE:
+            record_->write(os);
+            break;
+        case CONFIRM:
+            record_->confirm(os);
+            break;
+        case REMOVE:
+            record_->remove(os);
+            break;
+        }
+    }
+
+    std::string to_string() const override
+    {
+        return step_ == WRITE ? "route record write" : step_ == CONFIRM ? "route record confirm" : "route record remove";
+    }
+
+  private:
+    RouteRecord::Ptr record_;
+    const Step step_;
+};
+
 class Setup : public SetupBase
 {
   public:
@@ -250,10 +499,12 @@ class Setup : public SetupBase
     Setup(openvpn_io::io_context &io_context_arg,
           const Type tun_type,
           bool allow_local_dns_resolvers_arg,
-          const std::string &adapter_guid = "")
+          const std::string &adapter_guid = "",
+          const std::string &route_record_file = "")
         : delete_route_timer(io_context_arg),
           tun_type_(tun_type),
           adapter_guid_(adapter_guid),
+          route_record_file_(route_record_file),
           allow_local_dns_resolvers(allow_local_dns_resolvers_arg)
     {
     }
@@ -534,11 +785,12 @@ class Setup : public SetupBase
         }
     }
 
-    static void add_bypass_route(const Util::BestGateway &gw,
-                                 const std::string &route,
-                                 bool ipv6,
-                                 ActionList &add_cmds,
-                                 ActionList &remove_cmds_bypass_gw)
+    // UH VPN: returns the route's RouteState (null if none is added), for the route record
+    static IpCfg::RouteState::Ptr add_bypass_route(const Util::BestGateway &gw,
+                                                   const std::string &route,
+                                                   bool ipv6,
+                                                   ActionList &add_cmds,
+                                                   ActionList &remove_cmds_bypass_gw)
     {
         // UH VPN: IPv6 too, as a /128 (upstream added IPv4 bypass routes only)
         const unsigned int host = ipv6 ? 128 : 32;
@@ -550,11 +802,10 @@ class Setup : public SetupBase
             IpCfg::RouteState::Ptr owner(new IpCfg::RouteState());
             add_cmds.add(IpCfg::route(route, host, gw.interface_index(), gw_index, gw.gateway_address(), -1, true, owner, true));
             remove_cmds_bypass_gw.add(IpCfg::route(route, host, gw.interface_index(), gw_index, gw.gateway_address(), -1, false, owner, true));
+            return owner;
         }
-        else
-        {
-            OPENVPN_LOG("Skip bypass route to " << route << ", route is local");
-        }
+        OPENVPN_LOG("Skip bypass route to " << route << ", route is local");
+        return IpCfg::RouteState::Ptr();
     }
 
     // UH VPN: whether a pushed include route would take the server's own address: one of the
@@ -765,6 +1016,11 @@ class Setup : public SetupBase
         // had pushed block-ipv6 (same routes, metric and guard). A server that gives IPv6
         // (ifconfig-ipv6) is not affected.
         block_ipv6_ = pull.block_ipv6 || (pull.reroute_gw.ipv4 && !local6);
+
+        // UH VPN: routes this session puts on a physical interface, for crash cleanup
+        RouteRecord::Ptr record;
+        if (!route_record_file_.empty() && !l2_post)
+            record.reset(new RouteRecord(route_record_file_));
         if (block_ipv6_ && !pull.block_ipv6)
             os << "IPv4 default route through the tunnel and no IPv6 address in it: blocking IPv6 for this session\n";
 
@@ -903,7 +1159,12 @@ class Setup : public SetupBase
                 {
                     if (!(pull.reroute_gw.flags & RedirectGatewayFlags::RG_LOCAL))
                     {
-                        add_bypass_route(gw, pull.remote_address.address, pull.remote_address.ipv6, create, destroy);
+                        const IpCfg::RouteState::Ptr owner = add_bypass_route(gw, pull.remote_address.address, pull.remote_address.ipv6, create, destroy);
+                        if (record && owner)
+                        {
+                            record->add(pull.remote_address.address, pull.remote_address.ipv6 ? 128 : 32, gw.interface_index(), gw.gateway_address(), -1, owner);
+                            create.add(new ActionRouteRecord(record, ActionRouteRecord::CONFIRM));
+                        }
                         bypassed = true;
                     }
                 }
@@ -971,8 +1232,18 @@ class Setup : public SetupBase
                     }
                     else
                     {
-                        create.add(new TUNWINDOWS::AddRoute4Cmd(route.address, route.prefix_length, gw.interface_index(), "", gw.gateway_address(), metric, true));
-                        destroy.add(new TUNWINDOWS::AddRoute4Cmd(route.address, route.prefix_length, gw.interface_index(), "", gw.gateway_address(), metric, false));
+                        // UH VPN: owned, as the bypass route (IpCfg::RouteState): the delete
+                        // removes only a row this session's add created, and the route record
+                        // confirms only such a row
+                        const IpCfg::RouteState::Ptr owner(new IpCfg::RouteState());
+                        const std::string gw_index = to_string(gw.interface_index());
+                        create.add(IpCfg::route(route.address, route.prefix_length, gw.interface_index(), gw_index, gw.gateway_address(), metric, true, owner, true));
+                        destroy.add(IpCfg::route(route.address, route.prefix_length, gw.interface_index(), gw_index, gw.gateway_address(), metric, false, owner, true));
+                        if (record)
+                        {
+                            record->add(route.address, route.prefix_length, gw.interface_index(), gw.gateway_address(), metric, owner);
+                            create.add(new ActionRouteRecord(record, ActionRouteRecord::CONFIRM));
+                        }
                     }
                 }
                 if (ipv6_error)
@@ -1223,6 +1494,14 @@ class Setup : public SetupBase
         // switch it lands in another user's profile. UH servers push none.
         if (pull.proxy_auto_config_url.defined())
             os << "NOTE: the server pushed a proxy auto-config URL; ignored (UH VPN applies no pushed proxy)\n";
+
+        // UH VPN: the record is written before anything else is changed, and removed after
+        // everything else is undone
+        if (record && !record->empty())
+        {
+            create.insert(create.begin(), Action::Ptr(new ActionRouteRecord(record, ActionRouteRecord::WRITE)));
+            destroy.add(new ActionRouteRecord(record, ActionRouteRecord::REMOVE));
+        }
     }
 
     void adapter_config_l2(HANDLE th,
@@ -1321,6 +1600,7 @@ class Setup : public SetupBase
 
     const Type tun_type_;
     const std::string adapter_guid_;
+    const std::string route_record_file_; // empty: no route record (see RouteRecord)
     Util::TapNameGuidPair tap_;
     // UH VPN: rows read back at the end of setup (made per establish)
     IpCfg::RequiredRoutes::Ptr required_;
