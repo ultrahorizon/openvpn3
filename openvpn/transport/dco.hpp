@@ -67,7 +67,7 @@ struct DCO : public virtual RC<thread_unsafe_refcount>
         TunWin::DcoTunPersist::Ptr tun_persist;
         std::string adapter_guid; // empty: first marked adapter
         std::string route_record_file; // empty: no route record (TunWin::RouteRecord)
-        bool no_nrpt_exclude_rules = false; // no NRPT exclude rules in a full tunnel (redirect-gateway)
+        bool no_nrpt_exclude_rules = false; // no NRPT exclude rules in a full tunnel (IPv4 redirect-gateway)
 #endif
 
         TunProp::Config tun_prop;

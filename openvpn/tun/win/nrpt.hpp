@@ -610,16 +610,16 @@ using NRPT = Nrpt<Win::Reg, Win::NetApi>;
 /**
  * @brief UH VPN: whether NRPT::ActionCreate leaves out the exclude rules
  *
- * Only in a full tunnel: the option is set and redirect-gateway is in effect for IPv4 or
- * IPv6 (TunBuilderCapture::RerouteGW). A split tunnel keeps them, option or not.
+ * Only in a full tunnel: the option is set and redirect-gateway is in effect for IPv4
+ * (TunBuilderCapture::RerouteGW::ipv4, logged as "Reroute Gateway: IPv4=1"; the Google DNS
+ * fallback needs it too). Any other session, IPv6 redirected only included, keeps them.
  *
  * @param option        ClientAPI::Config::windowsNoNrptExcludeRules
  * @param reroute_ipv4  redirect-gateway in effect for IPv4
- * @param reroute_ipv6  redirect-gateway in effect for IPv6
  */
-inline bool nrpt_no_exclude_rules(bool option, bool reroute_ipv4, bool reroute_ipv6)
+inline bool nrpt_no_exclude_rules(bool option, bool reroute_ipv4)
 {
-    return option && (reroute_ipv4 || reroute_ipv6);
+    return option && reroute_ipv4;
 }
 
 } // namespace openvpn::TunWin

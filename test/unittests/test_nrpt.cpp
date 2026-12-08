@@ -244,7 +244,7 @@ class NrptTest : public testing::Test
 
     static bool nrpt_no_exclude_rules_split()
     {
-        return openvpn::TunWin::nrpt_no_exclude_rules(true, false, false);
+        return openvpn::TunWin::nrpt_no_exclude_rules(true, false);
     }
 
     static inline const DWORD pid = ::GetCurrentProcessId();
@@ -348,17 +348,22 @@ TEST_F(NrptTest, LogSaysNoExcludeRules)
 TEST(NrptGate, OnlyInAFullTunnel)
 {
     using openvpn::TunWin::nrpt_no_exclude_rules;
-    // full tunnel: IPv4, IPv6 or both redirected
-    EXPECT_TRUE(nrpt_no_exclude_rules(true, true, false));
-    EXPECT_TRUE(nrpt_no_exclude_rules(true, false, true));
-    EXPECT_TRUE(nrpt_no_exclude_rules(true, true, true));
+    // full tunnel: IPv4 redirected
+    EXPECT_TRUE(nrpt_no_exclude_rules(true, true));
     // split tunnel: the rules as with the option off
-    EXPECT_FALSE(nrpt_no_exclude_rules(true, false, false));
+    EXPECT_FALSE(nrpt_no_exclude_rules(true, false));
     // option off
-    EXPECT_FALSE(nrpt_no_exclude_rules(false, true, true));
-    EXPECT_FALSE(nrpt_no_exclude_rules(false, true, false));
-    EXPECT_FALSE(nrpt_no_exclude_rules(false, false, true));
-    EXPECT_FALSE(nrpt_no_exclude_rules(false, false, false));
+    EXPECT_FALSE(nrpt_no_exclude_rules(false, true));
+    EXPECT_FALSE(nrpt_no_exclude_rules(false, false));
+}
+
+TEST_F(NrptTest, Ipv6RedirectedOnlyRulesKept)
+{
+    // redirect-gateway for IPv6 only (pull.reroute_gw.ipv4 false): a split session for the
+    // application's traffic guard, so "." plus the exclude rules, option or not
+    const bool reroute_ipv4 = false;
+    create({}, openvpn::TunWin::nrpt_no_exclude_rules(true, reroute_ipv4));
+    EXPECT_EQ(rules().size(), 3u);
 }
 
 TEST_F(NrptTest, SplitTunnelWithoutDomainsKeepsExcludeRules)
