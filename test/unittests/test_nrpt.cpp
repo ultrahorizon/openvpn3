@@ -242,6 +242,11 @@ class NrptTest : public testing::Test
         TestNrpt::ActionCreate(pid, split_domains, dns_servers, {}, false, no_exclude_rules).execute(log);
     }
 
+    static bool nrpt_no_exclude_rules_split()
+    {
+        return openvpn::TunWin::nrpt_no_exclude_rules(true, false, false);
+    }
+
     static inline const DWORD pid = ::GetCurrentProcessId();
 };
 
@@ -339,3 +344,28 @@ TEST_F(NrptTest, LogSaysNoExcludeRules)
     EXPECT_EQ(TestNrpt::ActionCreate(pid, {}, {"10.8.0.1"}, {}, false, false).to_string().find("exclude_rules"), std::string::npos);
     EXPECT_EQ(TestNrpt::ActionCreate(pid, {".corp.vpn"}, {"10.8.0.1"}, {}, false, true).to_string().find("exclude_rules"), std::string::npos);
 }
+
+TEST(NrptGate, OnlyInAFullTunnel)
+{
+    using openvpn::TunWin::nrpt_no_exclude_rules;
+    // full tunnel: IPv4, IPv6 or both redirected
+    EXPECT_TRUE(nrpt_no_exclude_rules(true, true, false));
+    EXPECT_TRUE(nrpt_no_exclude_rules(true, false, true));
+    EXPECT_TRUE(nrpt_no_exclude_rules(true, true, true));
+    // split tunnel: the rules as with the option off
+    EXPECT_FALSE(nrpt_no_exclude_rules(true, false, false));
+    // option off
+    EXPECT_FALSE(nrpt_no_exclude_rules(false, true, true));
+    EXPECT_FALSE(nrpt_no_exclude_rules(false, true, false));
+    EXPECT_FALSE(nrpt_no_exclude_rules(false, false, true));
+    EXPECT_FALSE(nrpt_no_exclude_rules(false, false, false));
+}
+
+TEST_F(NrptTest, SplitTunnelWithoutDomainsKeepsExcludeRules)
+{
+    // A split tunnel whose server pushes DNS servers but no domains: "." plus the exclude
+    // rules, option or not.
+    create({}, nrpt_no_exclude_rules_split());
+    EXPECT_EQ(rules().size(), 3u);
+}
+

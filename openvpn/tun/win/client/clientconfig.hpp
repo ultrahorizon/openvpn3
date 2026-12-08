@@ -52,7 +52,7 @@ class ClientConfig : public TunClientFactory
     bool allow_local_dns_resolvers = false;
     std::string adapter_guid; // empty: first marked adapter
     std::string route_record_file; // empty: no route record (TunWin::RouteRecord)
-    bool no_nrpt_exclude_rules = false; // no NRPT exclude rules with the "." rule
+    bool no_nrpt_exclude_rules = false; // no NRPT exclude rules in a full tunnel (redirect-gateway)
 
     Frame::Ptr frame;
     SessionStats::Ptr stats;

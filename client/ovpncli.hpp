@@ -335,9 +335,10 @@ struct ConfigCommon
     // exactly those after a crash (format: TunWin::RouteRecord). Empty: no record.
     std::string windowsRouteRecordFile;
 
-    // UH VPN: on Windows, when all DNS goes to the tunnel (the NRPT rule for "."), add no
-    // NRPT exclude rules sending each local adapter's DNS suffix to that adapter's own
-    // DNS servers. Split DNS rules are not affected.
+    // UH VPN: on Windows, in a full tunnel (redirect-gateway for IPv4 or IPv6) where all DNS
+    // goes to the tunnel (the NRPT rule for "."), add no NRPT exclude rules sending each local
+    // adapter's DNS suffix to that adapter's own DNS servers. A split tunnel and split DNS
+    // rules are not affected.
     bool windowsNoNrptExcludeRules = false;
 
     // Allow usage of legacy (cipher) algorithm that are no longer considered safe

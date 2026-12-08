@@ -1340,7 +1340,7 @@ class Setup : public SetupBase
                 // To keep resolvers on loopback working, only split NRPT rules can be created
                 if (!allow_local_dns_resolvers || !split_domains.empty())
                 {
-                    create.add(new NRPT::ActionCreate(pid, split_domains, addresses, wide_search_domains, dnssec, no_nrpt_exclude_rules_));
+                    create.add(new NRPT::ActionCreate(pid, split_domains, addresses, wide_search_domains, dnssec, nrpt_no_exclude_rules(no_nrpt_exclude_rules_, pull.reroute_gw.ipv4, pull.reroute_gw.ipv6)));
                     destroy.add(new NRPT::ActionDelete(pid));
                 }
                 else if (allow_local_dns_resolvers && pull.block_outside_dns)
@@ -1434,7 +1434,7 @@ class Setup : public SetupBase
                         {
                             wide_search_domains.emplace_back(wstring::from_utf8(domain.to_string()));
                         }
-                        create.add(new NRPT::ActionCreate(pid, split_domains, dserv, wide_search_domains, false, no_nrpt_exclude_rules_));
+                        create.add(new NRPT::ActionCreate(pid, split_domains, dserv, wide_search_domains, false, nrpt_no_exclude_rules(no_nrpt_exclude_rules_, pull.reroute_gw.ipv4, pull.reroute_gw.ipv6)));
                         destroy.add(new NRPT::ActionDelete(pid));
 
                         // Apply changes to DNS settings
@@ -1603,7 +1603,7 @@ class Setup : public SetupBase
     const Type tun_type_;
     const std::string adapter_guid_;
     const std::string route_record_file_; // empty: no route record (see RouteRecord)
-    const bool no_nrpt_exclude_rules_; // no NRPT exclude rules with the "." rule
+    const bool no_nrpt_exclude_rules_; // no NRPT exclude rules in a full tunnel (redirect-gateway)
     Util::TapNameGuidPair tap_;
     // UH VPN: rows read back at the end of setup (made per establish)
     IpCfg::RequiredRoutes::Ptr required_;
