@@ -467,12 +467,14 @@ class Nrpt
                      const std::vector<std::string> &split_domains,
                      const std::vector<std::string> &dns_servers,
                      const std::vector<std::wstring> &search_domains,
-                     bool dnssec)
+                     bool dnssec,
+                     bool no_exclude_rules = false)
             : process_id_(process_id),
               split_domains_(split_domains),
               dns_servers_(dns_servers),
               search_domains_(search_domains),
-              dnssec_(dnssec)
+              dnssec_(dnssec),
+              no_exclude_rules_(no_exclude_rules)
         {
         }
 
@@ -481,7 +483,8 @@ class Nrpt
          *
          * In case a --dns server has no domains, we fall back to resolving
          * "all domains" with it and install rules excluding the domains
-         * found on the system, so local domain names keep working.
+         * found on the system, so local domain names keep working, unless
+         * no_exclude_rules is set: then all names go to the "." rule.
          *
          * @param log   where the rules will be logged to
          */
@@ -495,7 +498,8 @@ class Nrpt
                 domains = L".";
                 domains.push_back(L'\0');
                 domains.push_back(L'\0');
-                create_exclude_rules(process_id_, search_domains_);
+                if (!no_exclude_rules_)
+                    create_exclude_rules(process_id_, search_domains_);
             }
             else
             {
@@ -521,6 +525,8 @@ class Nrpt
                << " domains=[" << string::join(split_domains_, ",") << "]"
                << " dns_servers=[" << string::join(dns_servers_, ",") << "]"
                << " dnssec=[" << dnssec_ << "]";
+            if (no_exclude_rules_ && split_domains_.empty())
+                os << " exclude_rules=[none]";
             return os.str();
         }
 
@@ -530,6 +536,7 @@ class Nrpt
         const std::vector<std::string> dns_servers_;
         const std::vector<std::wstring> search_domains_;
         const bool dnssec_;
+        const bool no_exclude_rules_;
     };
 
     class ActionDelete : public Action

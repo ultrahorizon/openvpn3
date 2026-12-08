@@ -500,11 +500,13 @@ class Setup : public SetupBase
           const Type tun_type,
           bool allow_local_dns_resolvers_arg,
           const std::string &adapter_guid = "",
-          const std::string &route_record_file = "")
+          const std::string &route_record_file = "",
+          bool no_nrpt_exclude_rules = false)
         : delete_route_timer(io_context_arg),
           tun_type_(tun_type),
           adapter_guid_(adapter_guid),
           route_record_file_(route_record_file),
+          no_nrpt_exclude_rules_(no_nrpt_exclude_rules),
           allow_local_dns_resolvers(allow_local_dns_resolvers_arg)
     {
     }
@@ -1338,7 +1340,7 @@ class Setup : public SetupBase
                 // To keep resolvers on loopback working, only split NRPT rules can be created
                 if (!allow_local_dns_resolvers || !split_domains.empty())
                 {
-                    create.add(new NRPT::ActionCreate(pid, split_domains, addresses, wide_search_domains, dnssec));
+                    create.add(new NRPT::ActionCreate(pid, split_domains, addresses, wide_search_domains, dnssec, no_nrpt_exclude_rules_));
                     destroy.add(new NRPT::ActionDelete(pid));
                 }
                 else if (allow_local_dns_resolvers && pull.block_outside_dns)
@@ -1432,7 +1434,7 @@ class Setup : public SetupBase
                         {
                             wide_search_domains.emplace_back(wstring::from_utf8(domain.to_string()));
                         }
-                        create.add(new NRPT::ActionCreate(pid, split_domains, dserv, wide_search_domains, false));
+                        create.add(new NRPT::ActionCreate(pid, split_domains, dserv, wide_search_domains, false, no_nrpt_exclude_rules_));
                         destroy.add(new NRPT::ActionDelete(pid));
 
                         // Apply changes to DNS settings
@@ -1601,6 +1603,7 @@ class Setup : public SetupBase
     const Type tun_type_;
     const std::string adapter_guid_;
     const std::string route_record_file_; // empty: no route record (see RouteRecord)
+    const bool no_nrpt_exclude_rules_; // no NRPT exclude rules with the "." rule
     Util::TapNameGuidPair tap_;
     // UH VPN: rows read back at the end of setup (made per establish)
     IpCfg::RequiredRoutes::Ptr required_;

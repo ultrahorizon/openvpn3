@@ -52,6 +52,7 @@ class ClientConfig : public TunClientFactory
     bool allow_local_dns_resolvers = false;
     std::string adapter_guid; // empty: first marked adapter
     std::string route_record_file; // empty: no route record (TunWin::RouteRecord)
+    bool no_nrpt_exclude_rules = false; // no NRPT exclude rules with the "." rule
 
     Frame::Ptr frame;
     SessionStats::Ptr stats;
@@ -67,7 +68,7 @@ class ClientConfig : public TunClientFactory
         if (tun_setup_factory)
             return tun_setup_factory->new_setup_obj(io_context, tun_type, allow_local_dns_resolvers);
         else
-            return new TunWin::Setup(io_context, tun_type, allow_local_dns_resolvers, adapter_guid, route_record_file);
+            return new TunWin::Setup(io_context, tun_type, allow_local_dns_resolvers, adapter_guid, route_record_file, no_nrpt_exclude_rules);
     }
 
     static Ptr new_obj()
